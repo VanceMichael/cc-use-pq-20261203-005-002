@@ -4,7 +4,8 @@ import { districtTargets, getCampaign, kinds, targetAt } from "../frame/director
 import { liveAssignment, shiftLoad } from "../field/roster.js";
 import { returnAt, targetReturns } from "../field/returns.js";
 import { decisionFor } from "../review/decisions.js";
-import { effectiveForm, previewForm } from "../forms/schema.js";
+import { effectiveForm, formAt, previewForm } from "../forms/schema.js";
+import { transitionChain, transitionSummary } from "../forms/transition.js";
 import { closureFor, compareRelease, coverageFor, releaseAt } from "../release/publication.js";
 import type { BookStore } from "../store/book.js";
 
@@ -14,20 +15,27 @@ export function districtStatus(store:BookStore, actor:Actor, campaignId:string, 
   const {state,sequence,now}=store.read();
   const campaign=getCampaign(state.directory,campaignId);
   const targets=districtTargets(campaign,district);
-  const cover=coverageFor(campaign,district,state.records,state.review);
+  const cover=coverageFor(campaign,district,state.records,state.review,
+    state.forms,state.transitions,state.roster);
+  const coverByTarget=new Map(cover.rows.map(row=>[row.target,row]));
   const rows=targets.map(target=>{
     const task=liveAssignment(state.roster,campaign.id,target.id);
     const records=targetReturns(state.records,campaign.id,target.id);
     const recent=records.at(-1);
-    const closed=cover.rows.find(row=>row.target===target.id);
+    const closed=coverByTarget.get(target.id);
     const status=closed ? "accepted" : recent?.status==="pending" ? "review"
       : recent?.status==="returned" ? "revisit" : task ? "assigned" : "unassigned";
     return {id:target.id,kind:target.kind,sector:target.sector,status,shift:task?.shift,
+      transition:closed?.transition,outstanding:closed?.outstanding,
       review:recent?.status==="returned" ? decisionFor(state.review,recent)?.finding.reason : undefined};
   });
+  const transitionCounts={new:0,pending:0,legacy:0};
+  for (const row of cover.rows) {
+    transitionCounts[row.transition]+=1;
+  }
   const frozen=closureFor(state.publications,campaign.id,district);
   return {sequence,viewedAt:now,frame:campaign.sealed?.digest,covered:cover.rows.length,
-    total:targets.length,missing:cover.missing,seal:frozen?.hash,items:rows};
+    total:targets.length,missing:cover.missing,transitionCounts,seal:frozen?.hash,items:rows};
 }
 export function taskQueue(store:BookStore,actor:Actor,campaignId:string) {
   permission(actor,"enumerator");
@@ -40,7 +48,9 @@ export function taskQueue(store:BookStore,actor:Actor,campaignId:string) {
       const target=targetAt(campaign,task.target);
       const prior=targetReturns(state.records,campaign.id,target.id).at(-1);
       return {id:task.id,target:target.id,kind:target.kind,locator:target.locator,
-        completed:Boolean(task.completed),status:prior?.status,replaces:prior?.status==="returned" ? prior.id : undefined};
+        completed:Boolean(task.completed),status:prior?.status,
+        supplementOf:task.supplementOf,
+        replaces:prior?.status==="returned" ? prior.id : undefined};
     });
     return {...shift,tasks};
   });
@@ -54,6 +64,34 @@ export function formView(store:BookStore,actor:Actor,campaignId:string,kindValue
   const kind=enumeration(kindValue,kinds,"对象类型");
   const form=effectiveForm(state.forms,campaign,time(atValue,"查询时刻"));
   return {sequence,...previewForm(form,kind)};
+}
+/**
+ * 查某对象的旧表记录到当前版本的过渡口径：
+ * 哪些同义沿用、哪些需补访、哪些只按旧口径发布，并回传当前值与待补项。
+ */
+export function transitionView(store:BookStore,actor:Actor,campaignId:string,targetId:string) {
+  const {state,sequence}=store.read();
+  const campaign=getCampaign(state.directory,campaignId);
+  const target=targetAt(campaign,targetId);
+  inDistrict(actor,target.district);
+  permission(actor,"coordinator","reviewer","enumerator");
+  const accepted=targetReturns(state.records,campaign.id,target.id).filter(x=>x.status==="accepted" && !x.supplementOf);
+  const base=accepted[0];
+  if(!base) {
+    return {sequence,target:target.id,schema:undefined,transition:undefined};
+  }
+  const latestForm=[...Object.values(state.forms.versions).filter(x=>x.campaign===campaign.id)]
+    .sort((a,b)=>b.effectiveAt-a.effectiveAt)[0]!;
+  if(base.schema===latestForm.id) {
+    return {sequence,target:target.id,schema:base.schema,transition:undefined,current:true};
+  }
+  const declaration=transitionChain(state.transitions,state.forms,campaign,base.schema);
+  const form=formAt(state.forms,campaign,base.schema);
+  return {
+    sequence,target:target.id,schema:base.schema,base:base.id,
+    transition: declaration ? transitionSummary(declaration,target.kind,latestForm) : null,
+    priorForm:previewForm(form,target.kind),
+  };
 }
 export function reviewQueue(store:BookStore,actor:Actor,campaignId:string,district:string,limit:number) {
   permission(actor,"reviewer");
@@ -91,7 +129,14 @@ export function returnDetail(store:BookStore,actor:Actor,campaignId:string,id:st
   if (actor.role==="enumerator") {
     need(actor.id===entry.agent,"RETURN_SCOPE","只能查看自己的回执",403);
   }
-  return {sequence,entry,decision:decisionFor(state.review,entry)};
+  const base=entry.supplementOf ? state.records.entries[entry.supplementOf] : undefined;
+  return {
+    sequence,entry,decision:decisionFor(state.review,entry),
+    base: base ? {
+      id: base.id, hash: base.hash, schema: base.schema, answers: base.answers,
+      decision: decisionFor(state.review,base),
+    } : undefined,
+  };
 }
 export function releaseView(store:BookStore,actor:Actor,campaignId:string,id:string,verify:boolean) {
   const {state,sequence}=store.read();

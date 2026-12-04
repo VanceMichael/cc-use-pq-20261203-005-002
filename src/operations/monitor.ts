@@ -48,9 +48,20 @@ function stateFor(
   const base={id:target.id,kind:target.kind,sector:target.sector};
   const current=returns.filter(row=>row.received.when<=at).sort((a,b)=>
     b.received.when-a.received.when || b.id.localeCompare(a.id));
-  const settled=current.find(row=>statusAt(snapshot,row,at)==="covered");
-  if(settled) {
+  // 覆盖只看基础回执；补访回执是后续附加记录，不能替代基础覆盖判定。
+  const settled=current.find(row=>!row.supplementOf && statusAt(snapshot,row,at)==="covered");
+  // 基础回执已覆盖但补访派工仍在途：对象还需要补访，按待办呈现而非已完成。
+  const supplementOpen=Object.values(snapshot.roster.assignments).some(item=>
+    item.target===target.id && item.supplementOf && !item.withdrawn && !item.completed);
+  if(settled && !supplementOpen) {
     return {...base,state:"covered",shift:assignment?.shift};
+  }
+  if(settled && supplementOpen && assignment?.supplementOf) {
+    const supShift=snapshot.roster.shifts[assignment.shift];
+    if(supShift && supShift.end<=at) {
+      return {...base,state:"expired",shift:supShift.id,deadline:supShift.end};
+    }
+    return {...base,state:"revisit",shift:assignment.shift,issue:settled.id};
   }
   const latest=current.find(row=>row.status!=="withdrawn");
   if(latest && statusAt(snapshot,latest,at)==="pending") {
@@ -83,7 +94,14 @@ export function monitoring(store:BookStore,campaignId:string,districtInput:strin
   const relevant=Object.values(state.records.entries).filter(item=>
     item.campaign===campaign.id && item.district===district);
   const byTarget=indexBy(relevant,row=>row.target);
-  const byAssignment=new Map(assignments.map(item=>[item.target,item]));
+  // 同一对象可能有已完成原派工 + 在途补访派工；显式保留未结（未完成、未撤回）派工。
+  const byAssignment=new Map<string,Assignment>();
+  for(const item of assignments) {
+    const held=byAssignment.get(item.target);
+    if(!held || (held.completed && !item.completed)) {
+      byAssignment.set(item.target,item);
+    }
+  }
   const items=targets.map(target=>{
     const assignment=byAssignment.get(target.id);
     return stateFor(state,target,assignment,assignment ? state.roster.shifts[assignment.shift] : undefined,

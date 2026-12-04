@@ -3,8 +3,13 @@ import type { Mark } from "../core/values.js";
 import { kinds } from "../frame/directory.js";
 import type { Campaign, Kind } from "../frame/directory.js";
 
-export type Metric = "areaSqm" | "headCount" | "workers";
-export const metrics = ["areaSqm", "headCount", "workers"] as const;
+export type Metric =
+  | "areaSqm" | "headCount" | "workers"
+  | "areaSelf" | "areaManaged" | "facilityUse";
+export const metrics = [
+  "areaSqm", "headCount", "workers",
+  "areaSelf", "areaManaged", "facilityUse",
+] as const;
 export interface Requirement {
   metric: Metric;
   label: string;
@@ -82,6 +87,22 @@ export function validateAnswers(form: Form, kind: Kind, raw: unknown): Answers {
       answers[rule.metric] = number(rawValue, rule.label, rule.min, rule.max);
     }
   }
+  return answers;
+}
+export function validatePartialAnswers(form: Form, kind: Kind, raw: unknown): Answers {
+  const input = object(raw, "补访指标数据");
+  const allowed = new Set<string>(form.byKind[kind].map(x => x.metric));
+  for (const key of Object.keys(input)) {
+    need(allowed.has(key), "FORM_UNKNOWN_ANSWER", "本表无该指标：" + key, 400);
+  }
+  const answers: Answers = {};
+  for (const rule of form.byKind[kind]) {
+    const rawValue = input[rule.metric];
+    if (rawValue !== undefined) {
+      answers[rule.metric] = number(rawValue, rule.label, rule.min, rule.max);
+    }
+  }
+  need(Object.keys(answers).length > 0, "SUPPLEMENT_EMPTY", "补访回执至少要包含一项指标", 400);
   return answers;
 }
 export function previewForm(form: Form, kind: Kind) {

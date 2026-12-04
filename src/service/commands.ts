@@ -5,9 +5,10 @@ import { intake } from "../frame/import_receipts.js";
 import { openIncident, claimIncident, addIncidentNote, resolveIncident, openForDistrict } from "../field/incidents.js";
 import type { Campaign } from "../frame/directory.js";
 import { applyBatch } from "../field/batches.js";
-import { assign, assignmentAt, createShift, issuePacket, shiftAt, withdraw } from "../field/roster.js";
+import { assign, assignmentAt, createSupplement, createShift, issuePacket, shiftAt, withdraw } from "../field/roster.js";
 import { ingest, returnAt, targetReturns } from "../field/returns.js";
 import { effectiveForm, publishForm } from "../forms/schema.js";
+import { publishTransition } from "../forms/transition.js";
 import { decide, discardPending } from "../review/decisions.js";
 import { incidentClosureEvidence } from "../operations/monitor.js";
 import { closeDistrict, ensureWritable, publish } from "../release/publication.js";
@@ -63,6 +64,27 @@ const commands: Record<string,Handler> = {
     const form=publishForm(c.state.forms,campaign,c.data,mark(c.actor,c.at));
     return action(campaign.id,"",form.id,form);
   },
+  "transition.publish"(c) {
+    const campaign=scoped(c);
+    for (const district of Object.keys(campaign.districts)) {
+      inDistrict(c.actor,district);
+    }
+    const declaration=publishTransition(c.state.transitions,c.state.forms,campaign,c.data,c.actor,mark(c.actor,c.at));
+    return action(campaign.id,"",declaration.id,declaration);
+  },
+  "supplement.create"(c) {
+    permission(c.actor,"coordinator");
+    const campaign=scoped(c);
+    const base=returnAt(c.state.records,campaign,c.data.base);
+    inDistrict(c.actor,base.district);
+    ensureWritable(c.state.publications,campaign,base.district);
+    need(base.status==="accepted","SUPPLEMENT_STATE","只能对已接受的基础回执安排补访",409);
+    const baseTask=assignmentAt(c.state.roster,campaign,base.assignment);
+    const task=createSupplement(c.state.roster,campaign,c.data,c.actor,mark(c.actor,c.at),
+      {target:base.target,district:base.district,assignment:baseTask.id});
+    return action(campaign.id,base.district,base.target,
+      {assignment:task,base:base.id,schema:base.schema});
+  },
   "shift.create"(c) {
     const campaign=scoped(c);
     ensureWritable(c.state.publications,campaign,code(c.data.district));
@@ -109,10 +131,11 @@ const commands: Record<string,Handler> = {
     const campaign=scoped(c);
     const packet=present(c.state.roster.packets[code(c.data.packet)],"登记包");
     ensureWritable(c.state.publications,campaign,packet.district);
-    const received=ingest(c.state.records,c.state.roster,c.state.forms,campaign,c.data,c.actor,mark(c.actor,c.at));
+    const received=ingest(c.state.records,c.state.roster,c.state.forms,c.state.transitions,
+      campaign,c.data,c.actor,mark(c.actor,c.at));
     const items=received.returns.map(id=> {
       const row=present(c.state.records.entries[id],"回执");
-      return {id,hash:row.hash,target:row.target};
+      return {id,hash:row.hash,target:row.target,...(row.supplementOf ? {supplementOf:row.supplementOf} : {})};
     });
     return action(campaign.id,packet.district,received.id,{delivery:received,items});
   },
@@ -162,13 +185,14 @@ const commands: Record<string,Handler> = {
     const district=code(c.data.district);
     inDistrict(c.actor,district);
     need(!openForDistrict(c.state.incidents,campaign.id,district).length,"OPEN_INCIDENT","区域仍有待处理现场异常");
-    const closure=closeDistrict(c.state.publications,campaign,c.state.records,c.state.review,c.data,c.actor,mark(c.actor,c.at),
-      incidentClosureEvidence(c.state,campaign,district));
+    const closure=closeDistrict(c.state.publications,campaign,c.state.records,c.state.review,
+      c.state.forms,c.state.transitions,c.state.roster,
+      c.data,c.actor,mark(c.actor,c.at),incidentClosureEvidence(c.state,campaign,district));
     return action(campaign.id,closure.district,closure.id,{id:closure.id,hash:closure.hash,totals:closure.totals});
   },
   "release.publish"(c) {
     const campaign=scoped(c);
-    const result=publish(c.state.publications,campaign,c.data,c.actor,mark(c.actor,c.at));
+    const result=publish(c.state.publications,campaign,c.state.forms,c.data,c.actor,mark(c.actor,c.at));
     return action(campaign.id,"",result.id,result);
   },
 };

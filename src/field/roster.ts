@@ -23,6 +23,8 @@ export interface Assignment {
   assigned: Mark;
   withdrawn?: { reason: string; mark: Mark };
   completed?: Mark;
+  /** 补访派工指向原已接受的现场回执；普通派工无此字段。 */
+  supplementOf?: string;
 }
 export interface Packet {
   id: string;
@@ -74,6 +76,11 @@ export function liveAssignment(roster: Roster, campaign: string, target: string)
   return Object.values(roster.assignments).find(item =>
     item.campaign === campaign && item.target === target && !item.withdrawn);
 }
+/** 仍可登记（未撤回且未完成）的派工，同一对象至多一条。 */
+export function openAssignment(roster: Roster, campaign: string, target: string): Assignment | undefined {
+  return Object.values(roster.assignments).find(item =>
+    item.campaign === campaign && item.target === target && !item.withdrawn && !item.completed);
+}
 export function shiftLoad(roster: Roster, shift: string): Assignment[] {
   return Object.values(roster.assignments).filter(item => item.shift === shift && !item.withdrawn);
 }
@@ -87,7 +94,7 @@ export function assign(roster: Roster, campaign: Campaign, raw: unknown, actor: 
   inDistrict(actor, target.district);
   const shift = shiftAt(roster, input.shift, campaign);
   need(shift.district === target.district && mark.when < shift.end, "ASSIGN_WINDOW", "班次不覆盖对象的区域或登记时间");
-  need(!liveAssignment(roster, campaign.id, target.id), "ALREADY_ASSIGNED", "该对象已有有效派工");
+  need(!openAssignment(roster, campaign.id, target.id), "ALREADY_ASSIGNED", "该对象已有有效派工");
   need(shiftLoad(roster, shift.id).length < shift.capacity, "SHIFT_FULL", "班次名额已满");
   const assignment: Assignment = { id, campaign: campaign.id, district: target.district,
     target: target.id, worker: shift.worker, shift: shift.id, assigned: mark };
@@ -110,6 +117,38 @@ export function withdraw(roster: Roster, campaign: Campaign, input: Record<strin
   return task;
 }
 
+export interface SupplementBase {
+  target: string;
+  district: string;
+  assignment: string;
+}
+/**
+ * 补访派工：原派工已随接受回执完成后，为同一对象再派一条仅用于补访项的派工。
+ * 同一对象仍至多有一条未结派工。
+ */
+export function createSupplement(
+  roster: Roster, campaign: Campaign, raw: unknown, actor: Actor, mark: Mark, base: SupplementBase,
+): Assignment {
+  permission(actor, "coordinator");
+  frameReady(campaign);
+  const input = object(raw, "补访派工");
+  const id = code(input.id);
+  need(!roster.assignments[id], "ASSIGN_EXISTS", "派工编号已经使用");
+  const target = targetAt(campaign, input.target);
+  need(target.id === base.target, "SUPPLEMENT_SCOPE", "补访派工须对应原回执的对象", 400);
+  inDistrict(actor, target.district);
+  const shift = shiftAt(roster, input.shift, campaign);
+  need(shift.district === target.district && mark.when < shift.end, "ASSIGN_WINDOW", "班次不覆盖对象的区域或登记时间");
+  need(!openAssignment(roster, campaign.id, target.id), "ALREADY_ASSIGNED", "该对象已有未结派工");
+  need(shiftLoad(roster, shift.id).length < shift.capacity, "SHIFT_FULL", "班次名额已满");
+  const assignment: Assignment = {
+    id, campaign: campaign.id, district: target.district, target: target.id,
+    worker: shift.worker, shift: shift.id, assigned: mark, supplementOf: base.assignment,
+  };
+  roster.assignments[id] = assignment;
+  return assignment;
+}
+
 export function issuePacket(roster: Roster, campaign: Campaign, schema: string, raw: unknown, actor: Actor, mark: Mark): Packet {
   permission(actor, "enumerator");
   const data = object(raw, "登记包");
@@ -121,8 +160,11 @@ export function issuePacket(roster: Roster, campaign: Campaign, schema: string, 
   const targetIds = list(data.targets, "包内对象", x => code(x), 1, 300);
   unique(targetIds, "包内对象");
   const entries = targetIds.map(target => {
-    const task = present(liveAssignment(roster, campaign.id, target), "有效派工");
-    need(task.shift === shift.id && !task.completed, "PACKET_ASSIGNMENT", "对象不在本班可登记派工中");
+    const tasks = Object.values(roster.assignments).filter(item =>
+      item.campaign === campaign.id && item.target === target && item.shift === shift.id &&
+      !item.withdrawn && !item.completed);
+    const task = present(tasks[0], "有效派工");
+    need(tasks.length === 1, "PACKET_ASSIGNMENT", "对象在本班存在多条可登记派工，无法确定包内派工");
     return {target, assignment: task.id};
   });
   const payload = {id, campaign: campaign.id, frame: frameReady(campaign), shift: shift.id,

@@ -111,12 +111,13 @@ test("HTTP 写入错误、区域读取和日志游标走真实服务",async t=>{
   assert.equal(wrongType.status,415);
 });
 
-test("HTTP 验收包含上传回滚、范围审核、重新发布拒绝前置及来源核验",async()=>{
+test("HTTP 验收包含换表过渡、补访采纳、冲突保留与来源核验",async()=>{
   const result=await acceptance();
   assert.equal(result.总对象,3);
-  assert.equal(result.采集失败无部分入库,true);
-  assert.equal(result.重试回执一致,true);
-  assert.equal(result.范围外须独立复核,true);
-  assert.equal(result.合计平方米,1600);
+  assert.equal(result.旧表按采集时刻核对,true);
+  assert.equal(result.补访接入原回执,true);
+  assert.equal(result.冲突不自动覆盖,true);
+  assert.deepEqual(result.封存三档,{new:2,pending:0,legacy:1});
+  assert.deepEqual(result.设施缺测可解释,{sum:5,observed:1,denominator:3,missing:2});
   assert.equal(result.发布可复核,true);
 });

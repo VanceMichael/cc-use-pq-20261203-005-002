@@ -19,27 +19,41 @@ test("只在覆盖完成后封存，导出正确区分零值与没有观测",t=>
   s.review("vote2","r2","accept");
   assert.throws(()=>s.act("district.close",desk,{id:"early",district:north}),{code:"CLOSE_EARLY"});
   s.clock(end);
-  assert.throws(()=>s.act("district.close",desk,{id:"closed-s",district:south}),{code:"COVERAGE_OPEN"});
+  // r3 仍待审核，封存先要求审结，再谈覆盖缺口。
+  assert.throws(()=>s.act("district.close",desk,{id:"closed-s",district:south}),{code:"COVERAGE_PENDING"});
+  s.review("vote3","r3","accept");
   s.act("district.close",desk,{id:"closed-n",district:north});
   assert.throws(()=>s.act("release.publish",publisher,{id:"p",label:"发布件"}),{code:"MISSING"});
-  s.review("vote3","r3","accept");
   s.act("district.close",desk,{id:"closed-s",district:south});
   const p=s.act<Release>("release.publish",publisher,{id:"p",label:"发布件"}).value;
   const state=s.db.read().state;
   const c=state.directory.campaigns.pilot!;
   const exported=exportRelease(state.publications,c,p.id,publisher);
-  const row=exported.csv.split("\r\n").find(x=>x.startsWith("kind,household,"));
-  assert.equal(row,"kind,household,1,1,0,0,0,200,1,0,1,,");
-  const region=exported.csv.split("\r\n").find(x=>x.startsWith("district,south,"));
-  assert.equal(region,"district,south,1,1,0,0,0,1,1,,,1,1");
+  // CSV 为动态指标列，定位表头后核对 household 行的 areaSqm/headCount 口径。
+  const lines=exported.csv.split("\r\n");
+  const header=lines[0]!.split(",");
+  const household=lines.find(x=>x.startsWith("kind,household,"))!.split(",");
+  const col=(name:string)=>header.indexOf(name);
+  assert.equal(household[col("分组")],"kind");
+  assert.equal(household[col("areaSqm口径")],"new");
+  assert.equal(household[col("areaSqm合计")],"200");
+  assert.equal(household[col("areaSqm有效数")],"1");
+  assert.equal(household[col("areaSqm分母")],"1");
+  assert.equal(household[col("headCount有效数")],"1");
+  assert.equal(household[col("headCount合计")],"0");
+  const region=lines.find(x=>x.startsWith("district,south,"))!.split(",");
+  assert.equal(region[col("workers合计")],"1");
+  assert.equal(region[col("workers有效数")],"1");
   assert.equal(p.totals.sums.areaSqm,902);
   assert.equal(p.totals.sums.headCount,0);
   assert.equal(p.totals.observed.headCount,1);
+  assert.deepEqual(p.totals.transition,{new:3,pending:0,legacy:0});
   assert.deepEqual(compareExports(exported,exportRelease(state.publications,c,p.id,publisher)),
     {sameRelease:true,identical:true});
   const detail=provenance(state.publications,c,p.id,north,{...reviewer,districts:[north]});
   assert.equal(detail.coverage[0]?.submission,"r1");
   assert.equal(detail.coverage[0]?.returnHash,state.records.entries.r1?.hash);
+  assert.equal(detail.coverage[0]?.transition,"new");
   assert.throws(()=>exportRelease(state.publications,c,p.id,{...publisher,districts:[north]}),{code:"DISTRICT"});
   assert.deepEqual(verifyBook(state),[]);
   state.publications.closures["closed-n"]!.coverage[0]!.answers.areaSqm=4;

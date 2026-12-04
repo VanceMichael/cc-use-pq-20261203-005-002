@@ -2,9 +2,11 @@ import { code, digest, enumeration, list, need, number, object, present, sha, st
 import type { Actor, Mark } from "../core/values.js";
 import { registryWindow, targetAt } from "../frame/directory.js";
 import type { Campaign } from "../frame/directory.js";
-import { effectiveForm, formAt, validateAnswers } from "../forms/schema.js";
+import { effectiveForm, formAt, validateAnswers, validatePartialAnswers } from "../forms/schema.js";
 import type { Answers, Forms } from "../forms/schema.js";
-import { packetFor, workAt } from "./roster.js";
+import { transitionChain } from "../forms/transition.js";
+import type { Transitions } from "../forms/transition.js";
+import { assignmentAt, packetFor, workAt } from "./roster.js";
 import type { Assignment, Roster } from "./roster.js";
 
 export type Outcome = "collected" | "absent" | "refused" | "outside-scope";
@@ -25,6 +27,8 @@ export interface FieldReturn {
   reason?: string;
   answers: Answers;
   replaces?: string;
+  /** 补访回执指向原已接受的基础回执；普通回执无此字段。 */
+  supplementOf?: string;
   status: ReturnStatus;
   hash: string;
 }
@@ -69,8 +73,37 @@ function transition(records: Returns, campaign: Campaign, assignment: Assignment
   return predecessor.id;
 }
 
+interface SupplementContext {
+  base: FieldReturn;
+  baseAssignment: Assignment;
+  declaration: ReturnType<typeof transitionChain>;
+}
+
+function supplementContext(
+  records: Returns, roster: Roster, transitions: Transitions, forms: Forms,
+  campaign: Campaign, assignment: Assignment, raw: unknown,
+): SupplementContext {
+  const refId = code(raw, "补访关联回执");
+  const base = returnAt(records, campaign, refId);
+  need(base.status === "accepted", "SUPPLEMENT_STATE", "只能对已接受的基础回执办理补访", 409);
+  need(base.target === assignment.target, "SUPPLEMENT_SCOPE", "补访对象与原回执不一致", 400);
+  const baseAssignment = assignmentAt(roster, campaign, base.assignment);
+  need(assignment.supplementOf === baseAssignment.id, "SUPPLEMENT_SCOPE",
+    "补访派工未关联到该原回执的派工", 400);
+  const existing = targetReturns(records, campaign.id, assignment.target);
+  need(!existing.some(entry => entry.status === "pending" && entry.supplementOf === base.id),
+    "SUPPLEMENT_PENDING", "该原回执已有待审核补访，请先审结");
+  need(!existing.some(entry => entry.supplementOf === base.id && entry.assignment === assignment.id &&
+    entry.status !== "withdrawn"),
+    "SUPPLEMENT_EXISTS", "该补访派工已提交过回执");
+  const declaration = transitionChain(transitions, forms, campaign, base.schema);
+  need(declaration, "TRANSITION_MISSING",
+    "缺少从原表版本 " + base.schema + " 到当前版本的过渡说明，无法核对补访口径", 409);
+  return {base, baseAssignment, declaration};
+}
+
 export function ingest(
-  records: Returns, roster: Roster, forms: Forms, campaign: Campaign,
+  records: Returns, roster: Roster, forms: Forms, transitions: Transitions, campaign: Campaign,
   raw: unknown, actor: Actor, mark: Mark,
 ): Delivery {
   const body = object(raw, "上传包");
@@ -92,29 +125,54 @@ export function ingest(
     const grace = 2 * 24 * 60 * 60 * 1000;
     need(mark.when < campaign.closes + grace, "UPLOAD_EXPIRED", "离线上传宽限已经结束");
     const assignment = workAt(roster, campaign, packet, target.id, observed);
-    const effective = effectiveForm(forms, campaign, observed);
-    need(effective.id === form.id, "FORM_STALE", "现场采集时间对应的表已变化，应重新领取");
-    const outcome = enumeration(row.outcome, outcomes, "访问结果");
     const evidence = list(row.evidence, "现场凭证", x => sha(x, "凭证摘要"), 1, 12);
     unique(evidence, "现场凭证");
-    const replaces = transition(records, campaign, assignment, row.replaces);
-    if (replaces) {
-      need(observed >= present(records.entries[replaces], "原回执").observed,
-        "REPLACEMENT_TIME", "复访不能早于此前采集");
-    }
-    const reason = outcome === "collected" ? undefined : string(row.reason, "未填报原因");
-    const answers = outcome === "collected" ? validateAnswers(form, target.kind, row.answers) : {};
-    if (outcome !== "collected") {
-      need(row.answers === undefined || Object.keys(object(row.answers, "指标数据")).length === 0,
-        "OUTCOME_ANSWERS", "未填报结果不能保留数量", 400);
-    }
     number(evidence.length, "凭证数", 1, 12);
-    const terms = {
-      id: resultId, campaign: campaign.id, district: target.district, target: target.id,
-      assignment: assignment.id, packet: packet.id, schema: form.id, agent: actor.id,
-      observed, received: mark, outcome, reason, answers, evidence, replaces,
-    };
-    updates.push({...terms, status:"pending", hash:digest(terms)});
+
+    let entryTerms: Omit<FieldReturn, "status" | "hash">;
+    if (assignment.supplementOf) {
+      const context = supplementContext(records, roster, transitions, forms, campaign, assignment, row.supplementOf);
+      need(observed >= context.base.observed, "REPLACEMENT_TIME", "补访不能早于原采集时刻");
+      need(packet.schema === form.id && context.declaration?.to === form.id,
+        "FORM_STALE", "补访包版本与过渡说明的新版本不一致，应重新领取", 409);
+      const outcome = enumeration(row.outcome, ["collected"] as const, "补访结果");
+      need(outcome === "collected", "SUPPLEMENT_OUTCOME", "补访回执须为已填报结果", 400);
+      const answers = validatePartialAnswers(form, target.kind, row.answers);
+      const allowed = context.declaration.byKind[target.kind]
+        .filter(x => x.disposition === "supplement")
+        .map(x => x.metric);
+      for (const metric of Object.keys(answers)) {
+        need(allowed.includes(metric as (typeof allowed)[number]), "SUPPLEMENT_METRIC",
+          "该指标不属于本次过渡的补访范围（同义沿用项不得在补访中改写）：" + metric, 400);
+      }
+      entryTerms = {
+        id: resultId, campaign: campaign.id, district: target.district, target: target.id,
+        assignment: assignment.id, packet: packet.id, schema: form.id, agent: actor.id,
+        observed, received: mark, outcome, answers, evidence,
+        supplementOf: context.base.id,
+      };
+    } else {
+      const effective = effectiveForm(forms, campaign, observed);
+      need(effective.id === form.id, "FORM_STALE", "现场采集时间对应的表已变化，应重新领取");
+      const outcome = enumeration(row.outcome, outcomes, "访问结果");
+      const replaces = transition(records, campaign, assignment, row.replaces);
+      if (replaces) {
+        need(observed >= present(records.entries[replaces], "原回执").observed,
+          "REPLACEMENT_TIME", "复访不能早于此前采集");
+      }
+      const reason = outcome === "collected" ? undefined : string(row.reason, "未填报原因");
+      const answers = outcome === "collected" ? validateAnswers(form, target.kind, row.answers) : {};
+      if (outcome !== "collected") {
+        need(row.answers === undefined || Object.keys(object(row.answers, "指标数据")).length === 0,
+          "OUTCOME_ANSWERS", "未填报结果不能保留数量", 400);
+      }
+      entryTerms = {
+        id: resultId, campaign: campaign.id, district: target.district, target: target.id,
+        assignment: assignment.id, packet: packet.id, schema: form.id, agent: actor.id,
+        observed, received: mark, outcome, reason, answers, evidence, replaces,
+      };
+    }
+    updates.push({...entryTerms, status: "pending", hash: digest(entryTerms)});
   }
   for (const entry of updates) {
     records.entries[entry.id] = entry;

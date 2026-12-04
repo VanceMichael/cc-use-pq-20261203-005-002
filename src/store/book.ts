@@ -4,6 +4,8 @@ import { code, digest, need, number, time } from "../core/values.js";
 import type { Directory } from "../frame/directory.js";
 import type { Roster } from "../field/roster.js";
 import type { Forms } from "../forms/schema.js";
+import type { Transitions } from "../forms/transition.js";
+import { emptyTransitions } from "../forms/transition.js";
 import type { Returns } from "../field/returns.js";
 import type { Review } from "../review/decisions.js";
 import type { Publications } from "../release/publication.js";
@@ -17,6 +19,7 @@ export interface Book {
   directory: Directory;
   roster: Roster;
   forms: Forms;
+  transitions: Transitions;
   records: Returns;
   review: Review;
   publications: Publications;
@@ -24,7 +27,8 @@ export interface Book {
 const empty = (): Book => ({
   incidents:{items:{}},intakes:{},
   directory:{campaigns:{}},roster:{shifts:{},assignments:{},packets:{},batches:{}},
-  forms:{versions:{}},records:{entries:{},deliveries:{}},
+  forms:{versions:{}},transitions:emptyTransitions(),
+  records:{entries:{},deliveries:{}},
   review:{decisions:{}},publications:{closures:{},releases:{}},
 });
 export interface Change {

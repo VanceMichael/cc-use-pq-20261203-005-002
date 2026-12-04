@@ -21,6 +21,7 @@ export function verifyBook(state:Book):Finding[] {
   const returns=Object.values(state.records.entries);
   const decisions=Object.values(state.review.decisions);
   const closures=Object.values(state.publications.closures);
+  const transitions=Object.values(state.transitions.declarations);
   function flag(ok:unknown,campaign:string,subject:string,code:string):void {
     if (!ok) {
       output.push({campaign,subject,code});
@@ -33,14 +34,16 @@ export function verifyBook(state:Book):Finding[] {
       output.push({campaign:id,subject:issue.id,code:issue.problem});
     }
     for (const target of Object.values(campaign.targets)) {
-      const assigned=assignments.filter(x=>x.campaign===id && x.target===target.id && !x.withdrawn);
+      // 未结派工（未撤回、未完成）至多一条；已完成的原派工与补访派工可并存。
+      const open=assignments.filter(x=>x.campaign===id && x.target===target.id && !x.withdrawn && !x.completed);
+      flag(open.length<=1,id,target.id,"ASSIGNMENT_OVERLAP");
       const results=targetReturns(state.records,id,target.id);
-      const current=results.filter(x=>x.status==="accepted" || x.status==="pending");
-      flag(assigned.length<=1,id,target.id,"ASSIGNMENT_OVERLAP");
+      // 基础回执（不带补访关联）至多一条处于待审或生效；补访回执是独立的后续记录。
+      const current=results.filter(x=>(x.status==="accepted" || x.status==="pending") && !x.supplementOf);
       flag(current.length<=1,id,target.id,"RETURN_OVERLAP");
       flag(campaign.districts[target.district],id,target.id,"TARGET_DISTRICT");
-      if (assigned[0]?.completed) {
-        flag(current[0]?.status==="accepted" && current[0].assignment===assigned[0].id,id,target.id,"COMPLETE_WITHOUT_ACCEPT");
+      if (open[0]?.completed) {
+        flag(current[0]?.status==="accepted" && current[0].assignment===open[0].id,id,target.id,"COMPLETE_WITHOUT_ACCEPT");
       }
     }
     for (const shift of shifts.filter(x=>x.campaign===id)) {
@@ -48,6 +51,17 @@ export function verifyBook(state:Book):Finding[] {
       flag(load.length<=shift.capacity,id,shift.id,"OVER_CAPACITY");
       flag(load.every(x=>x.worker===shift.worker && x.district===shift.district && x.campaign===id),id,shift.id,"SHIFT_SCOPE");
     }
+  }
+  for (const declaration of transitions) {
+    const {hash,stamp: _stamp,...terms}=declaration;
+    flag(hash===digest(terms),declaration.campaign,declaration.id,"TRANSITION_HASH");
+    flag(Boolean(state.forms.versions[declaration.from] && state.forms.versions[declaration.to]),
+      declaration.campaign,declaration.id,"TRANSITION_FORM");
+  }
+  for (const task of assignments.filter(x=>x.supplementOf)) {
+    const base=assignments.find(x=>x.id===task.supplementOf);
+    flag(Boolean(base?.completed) && base?.target===task.target && base?.campaign===task.campaign,
+      task.campaign,task.id,"SUPPLEMENT_ASSIGNMENT");
   }
   for (const packet of packets) {
     const {digest:hash,...terms}=packet;
@@ -77,11 +91,47 @@ export function verifyBook(state:Book):Finding[] {
       flag(parent?.target===row.target && parent.assignment===row.assignment &&
         parent.status==="returned",row.campaign,row.id,"RETURN_PREDECESSOR");
     }
+    if (row.supplementOf) {
+      const base=state.records.entries[row.supplementOf];
+      const task=state.roster.assignments[row.assignment];
+      flag(base?.target===row.target && base.status==="accepted" &&
+        task?.supplementOf===base.assignment,row.campaign,row.id,"SUPPLEMENT_LINK");
+      flag(row.outcome==="collected",row.campaign,row.id,"SUPPLEMENT_OUTCOME");
+      if (status==="accepted") {
+        const vote=decisions.find(x=>x.submission===row.id);
+        flag(vote!==undefined && vote.adopt.every(metric=>metric in row.answers),
+          row.campaign,row.id,"SUPPLEMENT_ADOPT");
+        // 同一指标被两条接受补访采纳时，只有显式取代（supersedes 指向持有该指标的旧决定）才合法。
+        // 检查只针对做出取代动作的较新决定；被取代的旧决定本身不构成违规。
+        const siblings=targetReturns(state.records,row.campaign,row.target)
+          .filter(x=>x.supplementOf===row.supplementOf && x.id!==row.id && x.status==="accepted" &&
+            x.received.when<=row.received.when);
+        const overridden=new Set(vote?.supersedes ?? []);
+        for(const sibling of siblings) {
+          const priorVote=decisions.find(d=>d.submission===sibling.id);
+          if(!priorVote) {
+            continue;
+          }
+          const shared=vote?.adopt.filter(metric=>priorVote.adopt.includes(metric)).length ?? 0;
+          if(shared>0) {
+            // 共享指标必须由本次决定显式取代该旧决定；否则视为未授权的自动覆盖。
+            flag(overridden.has(priorVote.id),row.campaign,row.id,"SUPPLEMENT_CONFLICT");
+          }
+        }
+      }
+    }
   }
   for (const decision of decisions) {
     const {hash,...terms}=decision;
     flag(hash===digest(terms) && state.records.entries[decision.submission]?.hash===decision.submissionHash,
       decision.campaign,decision.id,"DECISION_LINK");
+    if(decision.supersedes) {
+      for(const older of decision.supersedes) {
+        const prior=decisions.find(x=>x.id===older);
+        flag(prior!==undefined && prior.target===decision.target,
+          decision.campaign,decision.id,"SUPERSEDE_LINK");
+      }
+    }
   }
   for (const closure of closures) {
     const {hash,...terms}=closure;
@@ -91,6 +141,19 @@ export function verifyBook(state:Book):Finding[] {
     for (const item of closure.coverage) {
       flag(state.records.entries[item.submission]?.hash===item.returnHash &&
         state.review.decisions[item.decision]?.hash===item.reviewHash,closure.campaign,closure.id,"CLOSURE_LINK");
+      // 封存中标记为待补访的对象必须仍有在途补访派工；缺测数与分母必须自洽。
+      if (item.transition==="pending") {
+        const base=state.records.entries[item.submission]!;
+        const openSupplement=assignments.some(x=>x.campaign===closure.campaign &&
+          x.target===item.target && x.supplementOf===base.assignment && !x.withdrawn && !x.completed);
+        flag(openSupplement,closure.campaign,closure.id,"PENDING_SUPPLEMENT");
+        flag(item.outstanding.length>0,closure.campaign,closure.id,"PENDING_OUTSTANDING");
+      }
+      for (const [metric,info] of Object.entries(closure.totals.denominators)) {
+        flag(info.stat.denominator>=info.stat.observed &&
+          info.stat.missing===info.stat.denominator-info.stat.observed,
+          closure.campaign,closure.id,"DENOMINATOR_"+metric);
+      }
     }
   }
   for (const release of Object.values(state.publications.releases)) {
